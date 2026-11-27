@@ -106,21 +106,21 @@ with Session(src_engine) as src, Session(dst_engine) as dst:
     print(f"Recipes    : {len(src_recipes)} processed")
 
     # --- Recipe ingredients ---
+    # Always replace lines for every recipe to ensure they're up to date
     src_lines = src.exec(select(RecipeIngredient)).all()
     migrated_lines = 0
+    for new_recipe_id in recipe_id_map.values():
+        existing_lines = dst.exec(
+            select(RecipeIngredient).where(RecipeIngredient.recipe_id == new_recipe_id)
+        ).all()
+        for e in existing_lines:
+            dst.delete(e)
+    dst.commit()
+
     for ln in src_lines:
         new_recipe_id = recipe_id_map.get(ln.recipe_id)
         new_ing_id = ing_id_map.get(ln.ingredient_id)
         if not new_recipe_id or not new_ing_id:
-            continue
-        # Skip if this recipe was already in Postgres (lines came with it)
-        already = dst.exec(
-            select(RecipeIngredient).where(
-                RecipeIngredient.recipe_id == new_recipe_id,
-                RecipeIngredient.ingredient_id == new_ing_id,
-            )
-        ).first()
-        if already:
             continue
         dst.add(RecipeIngredient(
             recipe_id=new_recipe_id,
