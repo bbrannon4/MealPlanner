@@ -1,5 +1,10 @@
 [server]
 headless = true
 
+[client]
+# The app is public: on a crash, show only the error type, not the full
+# message/traceback (which can include database host and query details).
+showErrorDetails = "type"
+
 [theme]
 base = "light"

@@ -1,10 +1,14 @@
 # Meal Planner
 
-Meal-planning tool for two people (or more): add recipes, build a weekly plan, and generate a consolidated shopping list split into staples vs. buy-this-week.
+Meal-planning tool for two people: add recipes, pick some for the week, and get a combined shopping list split into staples ("likely on hand") vs. things to buy.
 
-**Live app:** once deployed, both people just open the shared URL — no install needed.
+## How we use it
 
-## Local development (SQLite)
+There is **one shared database** (Supabase Postgres) and **one hosted app** (Streamlit Community Cloud). Both of us just open the app's URL in a browser: nothing to install, and every change is visible to the other person straight away.
+
+Running the app locally is only for development. If `DATABASE_URL` isn't configured, the app quietly falls back to a local `data/mealplanner.db` SQLite file that **only exists on that computer**. The sidebar shows which one you're using ("PostgreSQL (shared)" vs "SQLite (this computer only)").
+
+## Local development
 
 ```bash
 git clone <repo-url> && cd MealPlanner
@@ -14,78 +18,66 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Without any configuration the app falls back to a local `data/mealplanner.db` SQLite file.
+To work against the shared database instead of local SQLite, put the connection string in `.streamlit/secrets.toml` (gitignored, never commit it):
+
+```toml
+DATABASE_URL = "postgresql://postgres.[ref]:[password]@aws-0-[region].pooler.supabase.com:6543/postgres"
+```
+
+Scripts in `scripts/` read `DATABASE_URL` from the environment instead:
+
+```bash
+DATABASE_URL="postgresql://..." python scripts/add_milk_punches.py
+```
 
 ---
 
-## Cloud deployment (shared, free)
+## Hosting setup (already done, kept for reference)
 
-### 1 — Create a Supabase database
+### Supabase database
 
-1. Go to [supabase.com](https://supabase.com) and sign up (free).
-2. Create a new project; wait ~2 min for it to provision.
-3. Go to **Project Settings → Database → Connection string → URI**.
-4. Copy the URI — it looks like:
-   ```
-   postgresql://postgres.[ref]:[password]@aws-0-[region].pooler.supabase.com:6543/postgres
-   ```
+1. Create a free project at [supabase.com](https://supabase.com).
+2. **Project Settings → Database → Connection string → URI**, and copy it.
 
-### 2 — Migrate your existing recipes
+### Streamlit Community Cloud
 
-```bash
-# In your local repo with .venv active:
-export DATABASE_URL="postgresql://postgres.[ref]:[password]@..."
-python scripts/migrate_to_postgres.py
-```
-
-This reads `data/mealplanner.db` and copies all recipes, ingredients, and categories to Supabase. Safe to re-run — skips records that already exist.
-
-### 3 — Deploy to Streamlit Community Cloud
-
-1. Push this repo to GitHub (can be private).
-2. Go to [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
-3. Click **New app**, select this repo and `app.py`.
-4. In **Advanced settings → Secrets**, paste:
-   ```toml
-   DATABASE_URL = "postgresql://postgres.[ref]:[password]@..."
-   ```
-5. Click **Deploy**. Streamlit gives you a public URL — share it with your partner.
-
-### 4 — Local dev pointing at Supabase (optional)
-
-If you want your local copy to use the same cloud DB:
-
-```bash
-# .streamlit/secrets.toml  (gitignored — never commit this)
-DATABASE_URL = "postgresql://..."
-```
-
-Then `streamlit run app.py` as normal.
+1. Go to [share.streamlit.io](https://share.streamlit.io), sign in with GitHub, click **New app**, and pick this repo and `app.py`.
+2. In **Advanced settings → Secrets**, paste `DATABASE_URL = "postgresql://..."`.
+3. Deploy, and share the URL.
 
 ---
+
+## Things to know
+
+- **Supabase pauses idle free projects.** If the database sees little activity for about a week, Supabase pauses it and the app will show a connection error. To fix it, open the Supabase dashboard, select the project, and click **Resume project**. Data is kept.
+- **Backups:** the free plan has no downloadable backups, so use **Prepare backup → Download backup (.json)** in the app's sidebar now and then. The file has every recipe, ingredient line, category and ingredient setting.
+- **The app is public:** anyone with the URL can view and edit recipes. Database credentials stay server-side in Streamlit secrets, and crash messages only show the error type.
+- **Streamlit Cloud sleeps** after inactivity and takes a few seconds to wake.
+
+## Features
+
+- **Recipe import:** *Recipe Library → From URL* uses `recipe-scrapers`. Ingredient names are fuzzy-matched to existing ones; check the table before saving. Recipe names must be unique.
+- **Staples:** tick *staple* on the Ingredients page. Staples show under "likely on hand" instead of "to buy".
+- **Units:** shopping-list amounts are converted to each ingredient's *preferred unit* where possible (mass↔mass, volume↔volume). Amounts that can't be combined (e.g. cups vs grams) are listed on separate rows with a warning.
+- **PDF:** print any recipe to a one-page PDF.
 
 ## Project structure
 
 ```
-meal-planner/
-  app.py                    # Streamlit UI
-  core/
-    db.py                   # DB engine (SQLite fallback or Postgres via DATABASE_URL)
-    schema.py               # SQLModel table definitions
-    logic.py                # Business logic
-    importers.py            # URL recipe scraper
-    units.py, pantry.py
-  scripts/
-    migrate_to_postgres.py  # One-time SQLite → Postgres migration
-  .streamlit/
-    config.toml             # App settings (committed)
-    secrets.toml            # Local secrets — DO NOT COMMIT (gitignored)
-  data/.gitkeep
-  requirements.txt
+app.py                     # Streamlit UI
+core/
+  db.py                    # Engine: DATABASE_URL (Postgres) or local SQLite fallback
+  schema.py                # SQLModel tables
+  logic.py                 # CRUD, search, shopping-list consolidation, backup export
+  importers.py             # URL scraper + ingredient-line parser
+  ingredients.py           # Fuzzy ingredient-name matching
+  units.py                 # Unit aliases and conversion
+  pdf.py                   # Recipe PDF
+scripts/
+  add_milk_punches.py      # One-off: adds the clarified milk punch recipes
+  fix_recipe_notes.py      # One-off: rewrote instructions for the original recipes
+  export_recipes_pdf.py    # Export recipes to PDF
+.streamlit/
+  config.toml              # App settings (committed)
+  secrets.toml             # Local secrets: DO NOT COMMIT (gitignored)
 ```
-
-## Notes
-
-- **Recipe import:** paste a URL in *Recipe Library → From URL*. Uses `recipe-scrapers`; edit ingredient list before saving.
-- **Staples:** mark ingredients as staples in the Ingredients page — they appear in "likely on hand" and are excluded from the buy list.
-- **Free tier limits:** Supabase pauses projects after 1 week of inactivity (wakes in ~5 sec on next visit). Streamlit Community Cloud apps also sleep after inactivity (~10 sec to wake). Both are fine for personal use.

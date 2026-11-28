@@ -39,13 +39,8 @@ class RecipeIngredient(SQLModel, table=True):
     recipe: Recipe = Relationship(back_populates="lines")
     ingredient: Ingredient = Relationship()
 
-class PantryItem(SQLModel, table=True):
-    __table_args__ = {"extend_existing": True}
-    ingredient_id: int = Field(primary_key=True, foreign_key="ingredient.id")
-    on_hand_qty: float = 0.0
-    unit: str = "count"
-    min_qty_to_keep: float = 0.0
-
+# ShoppingList tables are unused for now; kept for a possible shared meal plan
+# (see GitHub issue #1).
 class ShoppingList(SQLModel, table=True):
     __table_args__ = {"extend_existing": True}
     id: Optional[int] = Field(default=None, primary_key=True)

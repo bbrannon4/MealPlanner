@@ -1,19 +1,11 @@
 # File: core/logic.py
 from typing import List, Dict, Any, Optional
 from collections import defaultdict
-import json
-from sqlalchemy import func
+from datetime import datetime, timezone
+from sqlalchemy import func, or_
 from sqlmodel import select
 
-from .schema import (
-    Ingredient,
-    Recipe,
-    RecipeIngredient,
-    Category,
-    ShoppingList,         # kept for compatibility if present elsewhere
-    ShoppingListItem,     # kept for compatibility
-    PantryItem,           # unused now; fine to keep in schema
-)
+from .schema import Ingredient, Recipe, RecipeIngredient, Category
 from .units import normalize_unit_str, try_convert
 
 # --- CRUD helpers ---
@@ -85,8 +77,45 @@ def list_recipes(session, search: Optional[str] = None) -> List[Recipe]:
     stmt = select(Recipe)
     if search and search.strip():
         s = f"%{search.strip()}%"
-        stmt = stmt.where(Recipe.name.like(s))
-    return session.exec(stmt).all()
+        stmt = stmt.where(or_(Recipe.name.ilike(s), Recipe.notes.ilike(s)))
+    return session.exec(stmt.order_by(func.lower(Recipe.name))).all()
+
+
+def find_recipe_by_name(session, name: str, exclude_id: Optional[int] = None) -> Optional[Recipe]:
+    """Case-insensitive lookup by name, optionally ignoring one recipe id."""
+    stmt = select(Recipe).where(func.lower(Recipe.name) == (name or "").strip().lower())
+    if exclude_id is not None:
+        stmt = stmt.where(Recipe.id != exclude_id)
+    return session.exec(stmt).first()
+
+
+def export_all(session) -> Dict[str, Any]:
+    """Everything needed to rebuild the recipe library, as plain JSON-able data."""
+    ings = {i.id: i for i in session.exec(select(Ingredient)).all()}
+    recipes = []
+    for r in session.exec(select(Recipe).order_by(Recipe.name)).all():
+        lines = session.exec(select(RecipeIngredient).where(RecipeIngredient.recipe_id == r.id)).all()
+        recipes.append({
+            "name": r.name,
+            "url": r.url,
+            "notes": r.notes,
+            "category": r.category.name if r.category else None,
+            "lines": [
+                {"ingredient": ings[l.ingredient_id].name if l.ingredient_id in ings else None,
+                 "quantity": l.quantity, "unit": l.unit, "form": l.form}
+                for l in lines
+            ],
+        })
+    return {
+        "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "categories": sorted(c.name for c in session.exec(select(Category)).all()),
+        "ingredients": [
+            {"name": i.name, "default_aisle": i.default_aisle, "is_staple": i.is_staple,
+             "preferred_unit": i.preferred_unit}
+            for i in sorted(ings.values(), key=lambda i: i.name.lower())
+        ],
+        "recipes": recipes,
+    }
 
 
 def list_ingredients(session) -> List[Ingredient]:
@@ -102,6 +131,19 @@ def ingredient_usage_counts(session) -> Dict[int, int]:
     ).all()
     counts = {ing_id: int(cnt) for ing_id, cnt in rows if ing_id is not None}
     return counts
+
+
+def update_ingredient_fields(session, changes: List[Dict[str, Any]]) -> None:
+    """Apply aisle/staple/unit edits by ingredient id in a single commit."""
+    for ch in changes:
+        ing = session.get(Ingredient, int(ch["id"]))
+        if not ing:
+            continue
+        ing.default_aisle = ch["default_aisle"]
+        ing.is_staple = bool(ch["is_staple"])
+        ing.preferred_unit = normalize_unit_str(ch["preferred_unit"]) or "count"
+        session.add(ing)
+    session.commit()
 
 
 def rename_or_merge_ingredient(session, ingredient_id: int, new_name: str) -> bool:
@@ -149,44 +191,58 @@ def delete_unused_ingredients(session) -> int:
 # --- Planning / consolidation ---
 
 def consolidate_for_shopping(session, recipe_ids: List[int]) -> Dict[str, Any]:
+    """Combine ingredient lines across recipes.
+
+    Amounts are converted to the ingredient's preferred unit when possible,
+    otherwise to another unit of the same family already seen for that
+    ingredient. Amounts that can't be converted (e.g. cups vs grams) get
+    their own row rather than being added together.
+    """
+    if not recipe_ids:
+        return {"preview_rows": [], "warnings": []}
     lines = session.exec(select(RecipeIngredient).where(RecipeIngredient.recipe_id.in_(recipe_ids))).all()
     ing_map = {i.id: i for i in session.exec(select(Ingredient)).all()}
-    # accumulate per ingredient in preferred unit where possible
-    total: Dict[int, Dict[str, Any]] = defaultdict(lambda: {"qty": 0.0, "unit": None, "sources": set()})
-    warnings = []
+    recipe_names = {r.id: r.name for r in session.exec(select(Recipe).where(Recipe.id.in_(recipe_ids))).all()}
 
+    buckets: Dict[tuple, Dict[str, Any]] = {}
     for line in lines:
         ing = ing_map.get(line.ingredient_id)
         if not ing:
             continue
-        target_unit = ing.preferred_unit or line.unit
-        ok, converted_qty = try_convert(line.quantity, line.unit, target_unit)
-        qty = converted_qty if ok else line.quantity
-        u = target_unit if ok else line.unit
-        if not ok and line.unit != target_unit:
-            warnings.append(f"Could not convert {ing.name} from {line.unit} to {target_unit}; kept {line.unit}.")
-        rec = total[line.ingredient_id]
-        if rec["unit"] is None:
-            rec["unit"] = u
-        if rec["unit"] == u:
-            rec["qty"] += qty
+        unit = normalize_unit_str(line.unit) or "count"
+        qty = float(line.quantity or 0.0)
+        preferred = normalize_unit_str(ing.preferred_unit) if ing.preferred_unit else unit
+        ok, converted = try_convert(qty, unit, preferred)
+        if ok:
+            unit, qty = preferred, converted
         else:
-            warnings.append(f"Conflicting units for {ing.name}: {rec['unit']} vs {u}.")
-            rec["qty"] += qty
-        rec["sources"].add(line.recipe.name if line.recipe else "recipe")
+            for (iid, existing_unit) in list(buckets):
+                if iid == ing.id:
+                    ok, converted = try_convert(qty, unit, existing_unit)
+                    if ok:
+                        unit, qty = existing_unit, converted
+                        break
+        b = buckets.setdefault((ing.id, unit), {"qty": 0.0, "sources": set()})
+        b["qty"] += qty
+        b["sources"].add(recipe_names.get(line.recipe_id, "recipe"))
 
-    # Build preview rows (sources as list)
     rows = []
-    for ing_id, rec in total.items():
-        ing = ing_map.get(ing_id)
+    units_per_ing: Dict[int, List[str]] = defaultdict(list)
+    for (ing_id, unit), b in buckets.items():
+        ing = ing_map[ing_id]
+        units_per_ing[ing_id].append(unit)
         rows.append({
-            "aisle": ing.default_aisle if ing else "",
-            "ingredient": ing.name if ing else str(ing_id),
-            "qty": rec["qty"],
-            "unit": rec["unit"],
-            "staple": ing.is_staple if ing else False,
-            "sources": sorted(rec["sources"]),
+            "aisle": ing.default_aisle or "",
+            "ingredient": ing.name,
+            "qty": round(b["qty"], 2),
+            "unit": unit,
+            "staple": bool(ing.is_staple),
+            "sources": sorted(b["sources"]),
         })
 
-    rows.sort(key=lambda r: (r["staple"], r["aisle"], r["ingredient"]))
-    return {"preview_rows": rows, "warnings": warnings}
+    warnings = [
+        f"{ing_map[i].name} is listed in units that can't be combined ({', '.join(sorted(us))}); add them up yourself."
+        for i, us in units_per_ing.items() if len(us) > 1
+    ]
+    rows.sort(key=lambda r: (r["staple"], r["aisle"], r["ingredient"].lower(), r["unit"]))
+    return {"preview_rows": rows, "warnings": sorted(warnings)}

@@ -1,17 +1,23 @@
 # File: app.py
+import json
+from datetime import date
+
 import pandas as pd
 import streamlit as st
+from sqlalchemy import func
 from sqlmodel import select
 
 from core.db import init_engine, init_db, get_session
 from core.schema import Recipe, Ingredient, RecipeIngredient, Category
 from core.logic import (
-    upsert_ingredient,
     upsert_recipe_with_lines,
     list_recipes,
     list_ingredients,
+    find_recipe_by_name,
+    export_all,
     consolidate_for_shopping,
     ingredient_usage_counts,
+    update_ingredient_fields,
     rename_or_merge_ingredient,
     delete_unused_ingredients,
 )
@@ -21,23 +27,48 @@ from core.ingredients import resolve_lines
 
 APP_TITLE = "Meal Planner"
 
-engine = init_engine()
-init_db(engine)
+
+@st.cache_resource
+def _engine():
+    """Create the engine and tables once per server process, not on every click."""
+    e = init_engine()
+    init_db(e)
+    return e
+
+
+engine = _engine()
 
 st.set_page_config(page_title=APP_TITLE, layout="wide")
 st.title(APP_TITLE)
 
-# Sidebar: storage info + counts
+# Sidebar: storage info + counts + backup
 with st.sidebar:
-    db_url = engine.url
-    if db_url.drivername.startswith("postgresql"):
-        st.caption(f"Storage: PostgreSQL ({db_url.host})")
+    if engine.url.drivername.startswith("postgresql"):
+        st.caption("Storage: PostgreSQL (shared)")
     else:
-        st.caption(f"Storage: SQLite (local)")
+        st.caption("Storage: SQLite (this computer only)")
     with get_session(engine) as ses:
-        recipe_count = len(ses.exec(select(Recipe)).all())
-        ingredient_count = len(ses.exec(select(Ingredient)).all())
+        recipe_count = ses.exec(select(func.count(Recipe.id))).one()
+        ingredient_count = ses.exec(select(func.count(Ingredient.id))).one()
     st.caption(f"Recipes: {recipe_count}  •  Ingredients: {ingredient_count}")
+    if st.button("Prepare backup", help="Download every recipe and ingredient as a JSON file"):
+        with get_session(engine) as ses:
+            st.session_state["backup_json"] = json.dumps(export_all(ses), indent=2, ensure_ascii=False)
+    if st.session_state.get("backup_json"):
+        st.download_button(
+            "Download backup (.json)",
+            data=st.session_state["backup_json"],
+            file_name=f"mealplanner-backup-{date.today().isoformat()}.json",
+            mime="application/json",
+        )
+
+
+def _fmt_qty(q) -> str:
+    try:
+        q = float(q or 0.0)
+    except Exception:
+        return ""
+    return "" if q == 0 else f"{round(q, 2):g}"
 
 PAGES = ["Recipe Library", "Meal Plan", "Ingredients"]
 page = st.sidebar.radio("Navigate", PAGES)
@@ -91,7 +122,10 @@ def _load_recipe_for_edit(session, recipe_id: int):
 def _save_edit(session, recipe_id: int, name: str, url: str, notes: str, category_name: str, lines_rows):
     r = session.get(Recipe, recipe_id)
     if not r:
-        return False
+        return "Edit failed (recipe not found)."
+    clash = find_recipe_by_name(session, name or "Untitled Recipe", exclude_id=recipe_id)
+    if clash:
+        return f'Another recipe is already called "{clash.name}". Pick a different name.'
     # category
     if category_name and category_name != "(none)":
         cat = session.exec(select(Category).where(Category.name == category_name)).first()
@@ -128,7 +162,7 @@ def _save_edit(session, recipe_id: int, name: str, url: str, notes: str, categor
             form=(row["form"] or None),
         ))
     session.commit()
-    return True
+    return None
 
 def _auto_df_height(nrows: int, row_px: int = 34, base_px: int = 68, max_px: int = 900) -> int:
     """
@@ -224,20 +258,25 @@ if page == "Recipe Library":
             with save_col1:
                 if st.button("Save Imported Recipe", key="save_import"):
                     lines = _clean_lines_for_save(edited.to_dict(orient="records"))
+                    save_name = (new_name or "Imported Recipe").strip()
                     with get_session(engine) as ses:
-                        upsert_recipe_with_lines(
-                            ses,
-                            name=new_name or "Imported Recipe",
-                            url=st.session_state.get("import_url_final", None),
-                            notes=st.session_state.get("imp_notes", ""),
-                            category_name=None if new_cat == "(none)" else new_cat,
-                            lines=lines,
-                        )
-                        st.success(f"Saved imported recipe: {new_name or 'Imported Recipe'}")
-                    st.session_state["import_data"] = None
-                    st.session_state["import_url_final"] = None
-                    st.session_state["import_pending"] = []
-                    st.rerun()
+                        clash = find_recipe_by_name(ses, save_name)
+                        if clash:
+                            st.error(f'A recipe called "{clash.name}" already exists. Change the name above, or edit the existing recipe instead.')
+                        else:
+                            upsert_recipe_with_lines(
+                                ses,
+                                name=save_name,
+                                url=st.session_state.get("import_url_final", None),
+                                notes=st.session_state.get("imp_notes", ""),
+                                category_name=None if new_cat == "(none)" else new_cat,
+                                lines=lines,
+                            )
+                    if not clash:
+                        st.session_state["import_data"] = None
+                        st.session_state["import_url_final"] = None
+                        st.session_state["import_pending"] = []
+                        st.rerun()
             with save_col2:
                 if st.button("Cancel import"):
                     st.session_state["import_data"] = None
@@ -269,17 +308,23 @@ if page == "Recipe Library":
             submitted = st.form_submit_button("Add Recipe")
         if submitted:
             lines = _clean_lines_for_save(edit_df.to_dict(orient="records"))
+            save_name = (r_name or "").strip()
             with get_session(engine) as ses:
-                upsert_recipe_with_lines(
-                    ses,
-                    name=r_name or "Untitled Recipe",
-                    url=url,
-                    notes=notes,
-                    category_name=None if category == "(none)" else category,
-                    lines=lines,
-                )
-                st.success(f"Saved recipe: {r_name or 'Untitled Recipe'}")
-            st.rerun()
+                clash = find_recipe_by_name(ses, save_name) if save_name else None
+                if not save_name:
+                    st.error("Give the recipe a name.")
+                elif clash:
+                    st.error(f'A recipe called "{clash.name}" already exists. Pick a different name, or edit the existing recipe instead.')
+                else:
+                    upsert_recipe_with_lines(
+                        ses,
+                        name=save_name,
+                        url=url,
+                        notes=notes,
+                        category_name=None if category == "(none)" else category,
+                        lines=lines,
+                    )
+                    st.rerun()
 
     # All Recipes + Edit/Delete
     st.subheader("All Recipes")
@@ -319,14 +364,14 @@ if page == "Recipe Library":
             with colD:
                 if st.button("Delete selected"):
                     # Remove lines first (avoid FK/orphans), keep ingredients table intact
-                    lines = ses.exec(select(RecipeIngredient).where(RecipeIngredient.recipe_id == rid)).all()
-                    for ln in lines:
-                        ses.delete(ln)
-                    r = ses.get(Recipe, rid)
-                    if r:
-                        ses.delete(r)
-                    ses.commit()
-                    st.success("Recipe deleted.")
+                    with get_session(engine) as del_ses:
+                        lines = del_ses.exec(select(RecipeIngredient).where(RecipeIngredient.recipe_id == rid)).all()
+                        for ln in lines:
+                            del_ses.delete(ln)
+                        r = del_ses.get(Recipe, rid)
+                        if r:
+                            del_ses.delete(r)
+                        del_ses.commit()
                     st.rerun()
 
     # Inline editor (after clicking "Edit selected")
@@ -359,7 +404,7 @@ if page == "Recipe Library":
                     cancel_edit = st.form_submit_button("Cancel")
             if save_edit:
                 with get_session(engine) as ses:
-                    ok = _save_edit(
+                    err = _save_edit(
                         ses,
                         rid,
                         r_name or "Untitled Recipe",
@@ -368,12 +413,11 @@ if page == "Recipe Library":
                         None if category == "(none)" else category,
                         edit_df.to_dict(orient="records"),
                     )
-                if ok:
-                    st.success("Recipe updated.")
+                if err:
+                    st.error(err)
                 else:
-                    st.error("Edit failed (recipe not found).")
-                st.session_state["editing_recipe_id"] = None
-                st.rerun()
+                    st.session_state["editing_recipe_id"] = None
+                    st.rerun()
             elif cancel_edit:
                 st.session_state["editing_recipe_id"] = None
                 st.rerun()
@@ -401,7 +445,15 @@ elif page == "Meal Plan":
             with get_session(engine) as ses:
                 consolidated = consolidate_for_shopping(ses, selected_ids)
             st.subheader("Combined Ingredients")
-            df = pd.DataFrame(consolidated["preview_rows"])
+            df = pd.DataFrame(
+                consolidated["preview_rows"],
+                columns=["aisle", "ingredient", "qty", "unit", "staple", "sources"],
+            )
+            if df.empty:
+                st.info("The selected recipes don't have any ingredients listed yet.")
+                st.stop()
+            for w in consolidated["warnings"]:
+                st.warning(w)
 
             have_df = df[df["staple"]].copy()
             buy_df  = df[~df["staple"]].copy()
@@ -424,13 +476,16 @@ elif page == "Meal Plan":
 
             st.subheader("Export (no save)")
             md_lines = [f"# Shopping List — {', '.join([n.split(' (id ')[0] for n in selections])}\n"]
-            for grp, sub in df.groupby(["aisle"], dropna=False):
+            for grp, sub in df.groupby("aisle", dropna=False):
                 md_lines.append(f"## {grp or 'Other'}\n")
                 for _, row in sub.iterrows():
                     src = row.get("sources") or []
                     src_txt = ", ".join(src) if isinstance(src, list) else str(src)
+                    amount = _fmt_qty(row["qty"])
+                    unit = "" if row["unit"] == "count" else str(row["unit"]).replace("_", " ")
+                    amount_txt = f"{amount} {unit}".strip()
                     md_lines.append(
-                        f"- {row['ingredient']}: {row['qty']:.2f} {row['unit']} "
+                        f"- {row['ingredient']}{': ' + amount_txt if amount_txt else ''} "
                         f"({'staple' if row['staple'] else 'buy'}) — {src_txt}"
                     )
             md_text = "\n".join(md_lines)
@@ -468,7 +523,7 @@ elif page == "Ingredients":
         edited = st.data_editor(
             df_ing,
             use_container_width=True,
-            num_rows="dynamic",
+            num_rows="fixed",
             column_config={
                 "is_staple": st.column_config.CheckboxColumn("staple"),
                 "used_in": st.column_config.NumberColumn("used in", disabled=True),
@@ -481,22 +536,27 @@ elif page == "Ingredients":
         c1, c2 = st.columns([1,1])
         with c1:
             if st.button("Save ingredient changes"):
+                orig_by_id = original.set_index("id")
+                field_changes, renames = [], []
+                for _, row in edited.iterrows():
+                    old = orig_by_id.loc[row["id"]]
+                    new_vals = {
+                        "id": int(row["id"]),
+                        "default_aisle": str(row["default_aisle"] or "Dry goods").strip() or "Dry goods",
+                        "is_staple": bool(row["is_staple"]),
+                        "preferred_unit": str(row["preferred_unit"] or "count").strip() or "count",
+                    }
+                    if (new_vals["default_aisle"] != old["default_aisle"]
+                            or new_vals["is_staple"] != bool(old["is_staple"])
+                            or new_vals["preferred_unit"] != old["preferred_unit"]):
+                        field_changes.append(new_vals)
+                    if str(row["name"]).strip() != str(old["name"]).strip():
+                        renames.append((int(row["id"]), str(row["name"])))
                 with get_session(engine) as ses:
-                    # Renames (and merges) first
-                    for _, row in edited.iterrows():
-                        old = original.loc[original["id"] == row["id"]].iloc[0]
-                        if str(row["name"]).strip() != str(old["name"]).strip():
-                            rename_or_merge_ingredient(ses, int(row["id"]), str(row["name"]))
-                    # Then update fields
-                    for _, row in edited.iterrows():
-                        upsert_ingredient(
-                            ses,
-                            name=str(row["name"]),
-                            default_aisle=str(row["default_aisle"] or "Dry goods"),
-                            is_staple=bool(row["is_staple"]),
-                            preferred_unit=str(row["preferred_unit"] or "count"),
-                        )
-                st.success("Ingredient updates saved.")
+                    # Field edits first (by id), then renames/merges
+                    update_ingredient_fields(ses, field_changes)
+                    for ing_id, new_name in renames:
+                        rename_or_merge_ingredient(ses, ing_id, new_name)
                 st.rerun()
 
         with c2:
