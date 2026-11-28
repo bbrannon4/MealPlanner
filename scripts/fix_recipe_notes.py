@@ -5,11 +5,12 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sqlmodel import Session, create_engine, select
+from sqlmodel import Session, select
+from core.db import init_engine
 from core.schema import Recipe
 
-DB_URL = os.environ.get("DATABASE_URL") or f"sqlite:///{ROOT / 'data' / 'mealplanner.db'}"
-engine = create_engine(DB_URL, echo=False, pool_pre_ping=DB_URL.startswith("postgresql"))
+engine = init_engine()  # DATABASE_URL env var, else .streamlit/secrets.toml, else local SQLite
+print(f"Database: {engine.url.render_as_string(hide_password=True)}")
 
 NOTES = {
 "Lasagna": """\

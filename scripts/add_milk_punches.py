@@ -2,20 +2,21 @@
 """Add 25 clarified milk punch recipes (category "Cocktails").
 
 Safe to re-run: recipes are upserted by name (existing lines replaced).
-Targets DATABASE_URL if set, otherwise the local data/mealplanner.db.
+Targets DATABASE_URL (env var or .streamlit/secrets.toml), otherwise the local data/mealplanner.db.
 """
 import os, sys
 from pathlib import Path
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from sqlmodel import Session, create_engine, select, SQLModel
+from sqlmodel import Session, select, SQLModel
+from core.db import init_engine
 from core import schema  # noqa: F401  (register tables)
 from core.schema import Ingredient
 from core.logic import upsert_recipe_with_lines
 
-DB_URL = os.environ.get("DATABASE_URL") or f"sqlite:///{ROOT / 'data' / 'mealplanner.db'}"
-engine = create_engine(DB_URL, echo=False, pool_pre_ping=DB_URL.startswith("postgresql"))
+engine = init_engine()  # DATABASE_URL env var, else .streamlit/secrets.toml, else local SQLite
+print(f"Database: {engine.url.render_as_string(hide_password=True)}")
 
 CATEGORY = "Cocktails"
 
@@ -609,6 +610,10 @@ def aisle_for(name):
     return "Liquor"
 
 
+# Likely on hand; excluded from the buy list.
+STAPLES = {"honey", "cinnamon sticks", "cloves", "simple syrup"}
+
+
 assert len(RECIPES) == 25, len(RECIPES)
 
 SQLModel.metadata.create_all(engine)
@@ -628,6 +633,9 @@ with Session(engine) as s:
     for ing in new:
         ing.default_aisle = aisle_for(ing.name)
         ing.preferred_unit = first_unit.get(ing.name, "count")
+        s.add(ing)
+    for ing in s.exec(select(Ingredient).where(Ingredient.name.in_(STAPLES))).all():
+        ing.is_staple = True
         s.add(ing)
     s.commit()
     print(f"\nCreated {len(new)} new ingredients.")
