@@ -4,8 +4,6 @@ from contextlib import contextmanager
 from sqlalchemy.engine import make_url
 from sqlmodel import SQLModel, create_engine, Session
 
-_engine_cache = None
-
 
 def _get_database_url() -> str:
     """Return the database URL from env var, Streamlit secrets, or local SQLite fallback."""
@@ -45,15 +43,18 @@ def _normalize_url(url: str):
 
 
 def init_engine():
-    global _engine_cache
-    if _engine_cache is None:
-        url = _normalize_url(_get_database_url())
-        kwargs = {"echo": False}
-        if url.get_backend_name() == "postgresql":
-            # Keep connections alive across Streamlit reruns
-            kwargs["pool_pre_ping"] = True
-        _engine_cache = create_engine(url, **kwargs)
-    return _engine_cache
+    """Build an engine from the current settings.
+
+    Not cached here on purpose: app.py caches it with st.cache_resource only
+    once it connects, so a fixed DATABASE_URL secret takes effect on the next
+    page load instead of sticking with a broken engine until a reboot.
+    """
+    url = _normalize_url(_get_database_url())
+    kwargs = {"echo": False}
+    if url.get_backend_name() == "postgresql":
+        # Keep connections alive across Streamlit reruns
+        kwargs["pool_pre_ping"] = True
+    return create_engine(url, **kwargs)
 
 
 def init_db(engine):
