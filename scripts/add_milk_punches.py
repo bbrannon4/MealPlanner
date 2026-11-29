@@ -574,7 +574,21 @@ Acid-adjusted pineapple juice: 200 ml pineapple juice + 6.4 g citric acid + 4 g 
 4. Filter three times.
 5. Serve topped with grapefruit soda (or grapefruit club soda) and a lime wedge.
 
-Variation (Aaron Deary, R&D Philadelphia, via r/cocktails): swap 2 oz of the tequila for 3 oz Giffard pamplemousse and 2 oz Ancho Reyes Verde, steep toasted anise, cinnamon, clove, cardamom and Sichuan peppercorn in the spirits for 2 h, add 8 oz tarragon–hoja santa tea, and use coconut milk instead of dairy. Serve 3–4 oz over ice topped with club soda.""",
+Alternate version: Paloma Milk Punch (Aaron Deary, R&D, Philadelphia; posted by u/JDeane_mk5)
+https://www.reddit.com/r/cocktails/comments/z025qz/your_best_clarified_milk_punch_recipes/
+About 30 oz.
+
+- 6 oz blanco tequila
+- 3 oz Giffard pamplemousse liqueur
+- 2 oz Ancho Reyes Verde
+- 8 oz tarragon and hoja santa tea (strength not given)
+- 4 oz grapefruit juice
+- 4 oz lime juice
+- 4 oz coconut milk
+- Spice blend of anise, cinnamon, clove, cardamom and Sichuan peppercorn, about 10 g each (amount to use is unclear)
+- Club soda to serve
+
+Toast the spices and steep in the tequila and liqueurs 2 h, then strain. Add tea. Slowly add the coconut milk and citrus, held in separate bowls, to that mixture. Refrigerate a few hours and strain until clear. Serve 3–4 oz over ice, topped with soda.""",
         ),
         lines=[
             L("blanco tequila", 8, "fl_oz"),
