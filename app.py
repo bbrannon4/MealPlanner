@@ -1,5 +1,6 @@
 # File: app.py
 import json
+import re
 from datetime import date
 
 import pandas as pd
@@ -24,6 +25,7 @@ from core.logic import (
 from core.importers import fetch_and_parse_recipe
 from core.pdf import recipe_pdf_bytes
 from core.ingredients import resolve_lines
+from core.steps import parse_instructions, format_amount
 
 APP_TITLE = "Meal Planner"
 
@@ -70,7 +72,7 @@ def _fmt_qty(q) -> str:
         return ""
     return "" if q == 0 else f"{round(q, 2):g}"
 
-PAGES = ["Recipe Library", "Meal Plan", "Ingredients"]
+PAGES = ["Recipe Library", "Recipe Viewer", "Meal Plan", "Ingredients"]
 page = st.sidebar.radio("Navigate", PAGES)
 
 # -------------------------
@@ -163,6 +165,10 @@ def _save_edit(session, recipe_id: int, name: str, url: str, notes: str, categor
         ))
     session.commit()
     return None
+
+def _md_escape(text: str) -> str:
+    """Show recipe text literally: no stray bold/italics, headings or LaTeX ($)."""
+    return re.sub(r"([\\`*_{}\[\]<>#+|$~])", r"\\\1", str(text or ""))
 
 def _auto_df_height(nrows: int, row_px: int = 34, base_px: int = 68, max_px: int = 900) -> int:
     """
@@ -421,6 +427,65 @@ if page == "Recipe Library":
             elif cancel_edit:
                 st.session_state["editing_recipe_id"] = None
                 st.rerun()
+
+# -------------------------
+# Recipe Viewer: ingredients and instructions side by side, each scrolling on its own
+# -------------------------
+elif page == "Recipe Viewer":
+    st.header("Recipe Viewer")
+    with get_session(engine) as ses:
+        recipes = sorted(ses.exec(select(Recipe)).all(), key=lambda r: (r.name or "").lower())
+    if not recipes:
+        st.info("Add some recipes first in the Recipe Library.")
+    else:
+        by_label = {f"{r.name} (id {r.id})": r.id for r in recipes}
+        label = st.selectbox("Recipe", list(by_label), key="viewer_recipe")
+        rid = by_label[label]
+        with get_session(engine) as ses:
+            r = ses.get(Recipe, rid)
+            meta = [r.category.name] if r.category else []
+            notes = r.notes or ""
+            url = r.url or ""
+            rows = ses.exec(
+                select(RecipeIngredient, Ingredient)
+                .join(Ingredient, Ingredient.id == RecipeIngredient.ingredient_id)
+                .where(RecipeIngredient.recipe_id == rid)
+                .order_by(RecipeIngredient.id)
+            ).all()
+            lines = [(format_amount(ln.quantity, ln.unit), ing.name, ln.form or "") for ln, ing in rows]
+
+        if url:
+            meta.append(f"[Source]({url})")
+        if meta:
+            st.caption("  •  ".join(meta))
+
+        pane_px = 620
+        left, right = st.columns([2, 3], gap="large")
+        with left:
+            st.subheader("Ingredients")
+            with st.container(height=pane_px, border=True):
+                if not lines:
+                    st.caption("No ingredients recorded.")
+                items = []
+                for amount, name, form in lines:
+                    desc = _md_escape(name) + (f", *{_md_escape(form)}*" if form else "")
+                    items.append(f"- **{_md_escape(amount)}** {desc}" if amount else f"- {desc}")
+                if items:
+                    st.markdown("\n".join(items))
+        with right:
+            st.subheader("Instructions")
+            with st.container(height=pane_px, border=True):
+                blocks = parse_instructions(notes)
+                if not blocks:
+                    st.caption("No instructions recorded.")
+                for b in blocks:
+                    text = _md_escape(b["text"])
+                    if b["kind"] == "heading":
+                        st.markdown(f"##### {text}")
+                    elif b["kind"] == "step":
+                        st.markdown(f"**{b['number']}.** {text}")
+                    else:
+                        st.markdown(text)
 
 # -------------------------
 # Meal Plan (ephemeral shopping list)

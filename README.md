@@ -60,6 +60,7 @@ DATABASE_URL="postgresql://..." python scripts/add_milk_punches.py
 - **Staples:** tick *staple* on the Ingredients page. Staples show under "likely on hand" instead of "to buy".
 - **Units:** shopping-list amounts are converted to each ingredient's *preferred unit* where possible (mass↔mass, volume↔volume). Amounts that can't be combined (e.g. cups vs grams) are listed on separate rows with a warning.
 - **PDF:** print any recipe to a one-page PDF.
+- **Recipe Viewer:** ingredients on the left and instructions on the right, each in its own box that scrolls separately, so the amounts stay on screen while you work through the steps.
 
 ## Project structure
 
@@ -73,6 +74,7 @@ core/
   ingredients.py           # Fuzzy ingredient-name matching
   units.py                 # Unit aliases and conversion
   pdf.py                   # Recipe PDF
+  steps.py                 # Instruction steps + amount formatting for the Recipe Viewer
 scripts/
   add_milk_punches.py      # One-off: adds the clarified milk punch recipes
   fix_recipe_notes.py      # One-off: rewrote instructions for the original recipes
