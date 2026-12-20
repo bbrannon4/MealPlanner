@@ -29,6 +29,71 @@ def normalize_name(name: str) -> str:
     return " ".join(words).strip()
 
 
+# Words that turn a base ingredient into a different one: "coconut milk" is not
+# "milk", "brown sugar" is not "sugar".
+_IDENTITY_WORDS = {
+    "coconut", "almond", "oat", "soy", "rice", "cashew", "goat", "buttermilk",
+    "brown", "powdered", "confectioners", "condensed", "evaporated", "smoked",
+    "sweet", "sour", "baking", "cream", "corn", "cornstarch", "self-rising",
+    "bread", "cake", "pastry", "wine", "vinegar", "sesame", "olive", "vegetable",
+    "canola", "peanut", "chicken", "beef", "pork", "turkey", "fish", "oyster",
+    "rich", "dark", "light", "spiced", "golden", "white", "black", "red", "green",
+}
+
+# Packaging, not the ingredient: "Earl Grey tea bags" is Earl Grey tea.
+_PACKAGING_WORDS = {"bag", "can", "jar", "bottle", "packet", "package", "box", "tin", "carton"}
+
+# How alike two words must be to count as the same word (typos, plurals):
+# "basking"/"baking" passes, "lime"/"lemon" and "soda"/"powder" don't.
+_WORD_SIMILARITY = 80.0
+
+
+def _singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith(("oes", "shes", "ches")):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _word_list(norm_name: str) -> List[str]:
+    words = [_singular(w) for w in re.findall(r"[a-z][a-z'-]*", norm_name)]
+    return [w for w in words if w not in _PACKAGING_WORDS] or words
+
+
+def _same_word(a: str, b: str) -> bool:
+    return a == b or fuzz.ratio(a, b) >= _WORD_SIMILARITY
+
+
+def same_ingredient(a: str, b: str) -> bool:
+    """Could two normalized names be the same ingredient?
+
+    Word by word, not letter by letter:
+      - every word of the shorter name must appear (allowing typos and
+        plurals) in the longer one, so "baking powder" never matches
+        "baking soda", and "black pepper" never matches "white pepper";
+      - the last word, the kind of thing it is, must agree, so "garlic
+        powder" never matches "garlic";
+      - extra words in the longer name can't be ones that make it a
+        different product ("coconut milk" vs "milk").
+    """
+    wa, wb = _word_list(a), _word_list(b)
+    if not wa or not wb:
+        return False
+    short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
+    if not _same_word(short[-1], long_[-1]):
+        return False
+    unused = list(long_)
+    for w in short:
+        hit = next((u for u in unused if _same_word(w, u)), None)
+        if hit is None:
+            return False
+        unused.remove(hit)
+    return not any(u in _IDENTITY_WORDS for u in unused)
+
+
 def find_match(
     name: str,
     existing_names: List[str],
@@ -50,13 +115,18 @@ def find_match(
     norm_input = normalize_name(name)
     norm_map: Dict[str, str] = {normalize_name(e): e for e in existing_names}
 
-    result = process.extractOne(
-        norm_input, list(norm_map.keys()), scorer=fuzz.token_sort_ratio
+    # Best-scoring candidate that could really be the same ingredient: a high
+    # letter score alone isn't enough ("baking powder" vs "baking soda").
+    candidates = process.extract(
+        norm_input, list(norm_map.keys()), scorer=fuzz.token_sort_ratio, limit=None
     )
-    if result is None:
+    best = next(
+        ((m, sc) for m, sc, _ in candidates if sc >= medium and same_ingredient(norm_input, m)),
+        None,
+    )
+    if best is None:
         return None, 0.0, "none"
-
-    matched_norm, score, _ = result
+    matched_norm, score = best
     matched_original = norm_map[matched_norm]
 
     # Don't match a name to itself (happens when re-importing a recipe)
@@ -65,9 +135,7 @@ def find_match(
 
     if score >= high:
         return matched_original, score, "high"
-    if score >= medium:
-        return matched_original, score, "medium"
-    return None, score, "none"
+    return matched_original, score, "medium"
 
 
 def resolve_lines(
