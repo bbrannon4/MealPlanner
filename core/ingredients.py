@@ -1,6 +1,6 @@
 # File: core/ingredients.py
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Dict, FrozenSet, List, Optional, Tuple
 
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Indel
@@ -63,6 +63,17 @@ def _word_list(norm_name: str) -> List[str]:
     return [w for w in words if w not in _PACKAGING_WORDS] or words
 
 
+def name_key(name: str) -> str:
+    """Lookup key for the saved same-as / not-the-same lists: lowercase,
+    singular, packaging words dropped ("Scallions" and "scallion" share a key).
+    Prep words are kept, so "crushed tomatoes" and "tomatoes" stay apart."""
+    return " ".join(_word_list((name or "").lower()))
+
+
+def pair_key(a: str, b: str) -> FrozenSet[str]:
+    return frozenset((name_key(a), name_key(b)))
+
+
 def _same_word(a: str, b: str) -> bool:
     """Same word, or a likely typo of it: one letter missing or extra
     ("basking"/"baking", "tomatos"/"tomatoes") or two letters swapped
@@ -120,6 +131,8 @@ def find_match(
     existing_names: List[str],
     high: float = 92.0,
     medium: float = 72.0,
+    aliases: Optional[Dict[str, str]] = None,
+    not_same: Optional[AbstractSet[FrozenSet[str]]] = None,
 ) -> Tuple[Optional[str], float, str]:
     """
     Compare `name` against `existing_names` on normalized forms: a
@@ -131,8 +144,19 @@ def find_match(
       "medium" — ask the user (medium <= score < high), including a name
                  plus describing words ("black pepper" for "pepper")
       "none"   — treat as new ingredient
+
+    `aliases` ({name_key: target name}) and `not_same` (set of pair_key) are
+    the user's saved answers. They win over the built-in rules: an alias is
+    always a high-confidence match, and a not-same pair is never suggested.
     """
-    if not existing_names or not name.strip():
+    if not name.strip():
+        return None, 0.0, "none"
+
+    target = (aliases or {}).get(name_key(name))
+    if target and target.strip().lower() != name.strip().lower():
+        return target, 100.0, "high"
+
+    if not existing_names:
         return None, 0.0, "none"
 
     norm_input = normalize_name(name)
@@ -146,6 +170,8 @@ def find_match(
     # word-by-word check count: "baking powder" is never "baking soda".
     best: Optional[Tuple[float, float, str]] = None
     for cand_norm in norm_map:
+        if not_same and pair_key(name, norm_map[cand_norm]) in not_same:
+            continue
         rel = _relation(norm_input, cand_norm)
         if rel is None:
             continue
@@ -177,6 +203,8 @@ def resolve_lines(
     existing_names: List[str],
     high: float = 92.0,
     medium: float = 72.0,
+    aliases: Optional[Dict[str, str]] = None,
+    not_same: Optional[AbstractSet[FrozenSet[str]]] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """
     Walk import lines and fuzzy-match ingredient names against existing ones.
@@ -195,7 +223,7 @@ def resolve_lines(
         new_line = dict(line)
 
         if name:
-            matched, score, confidence = find_match(name, existing_names, high, medium)
+            matched, score, confidence = find_match(name, existing_names, high, medium, aliases, not_same)
             if confidence == "high":
                 new_line["ingredient"] = matched
                 new_line["_auto_merged_from"] = name

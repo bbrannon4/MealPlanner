@@ -57,6 +57,7 @@ DATABASE_URL="postgresql://..." python scripts/add_milk_punches.py
 ## Features
 
 - **Recipe import:** *Recipe Library → From URL* uses `recipe-scrapers`. Ingredient names are fuzzy-matched to existing ones; check the table before saving. Recipe names must be unique.
+- **Ingredient matching memory:** when an import asks whether two ingredients are the same, your answer is saved and never asked again. Renaming or merging an ingredient on the Ingredients page also saves the old name. See and edit both lists ("Same as" / "Not the same") under *Ingredients → Matching memory*. They're shared and included in the backup file.
 - **Staples:** tick *staple* on the Ingredients page. Staples show under "likely on hand" instead of "to buy".
 - **Units:** shopping-list amounts are converted to each ingredient's *preferred unit* where possible (mass↔mass, volume↔volume). Amounts that can't be combined (e.g. cups vs grams) are listed on separate rows with a warning.
 - **PDF:** print any recipe to a one-page PDF.

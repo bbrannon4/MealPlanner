@@ -17,6 +17,23 @@ class Ingredient(SQLModel, table=True):
     is_staple: bool = False
     preferred_unit: str = "count"
 
+class IngredientAlias(SQLModel, table=True):
+    """Learned equivalence: recipes that say `alias` mean the ingredient `target`
+    ("scallions" -> "green onion"). Stored by name, not id, so it survives the
+    target being renamed (updated in place) or deleted as unused (recreated on
+    next use)."""
+    __table_args__ = {"extend_existing": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+    alias: str
+    target: str
+
+class IngredientNotSame(SQLModel, table=True):
+    """Learned difference: never suggest these two names as the same ingredient."""
+    __table_args__ = {"extend_existing": True}
+    id: Optional[int] = Field(default=None, primary_key=True)
+    name_a: str
+    name_b: str
+
 class Recipe(SQLModel, table=True):
     __table_args__ = {"extend_existing": True}
     id: Optional[int] = Field(default=None, primary_key=True)

@@ -21,6 +21,14 @@ from core.logic import (
     update_ingredient_fields,
     rename_or_merge_ingredient,
     delete_unused_ingredients,
+    load_match_memory,
+    remember_same,
+    remember_not_same,
+    list_aliases,
+    list_not_same,
+    forget_aliases,
+    forget_not_same,
+    apply_aliases,
 )
 from core.importers import fetch_and_parse_recipe
 from core.pdf import recipe_pdf_bytes
@@ -149,7 +157,7 @@ def _save_edit(session, recipe_id: int, name: str, url: str, notes: str, categor
     for e in existing:
         session.delete(e)
     session.commit()
-    for row in _clean_lines_for_save(lines_rows):
+    for row in apply_aliases(session, _clean_lines_for_save(lines_rows)):
         ing = session.exec(select(Ingredient).where(Ingredient.name == row["ingredient"])).first()
         if not ing:
             ing = Ingredient(name=row["ingredient"])
@@ -211,7 +219,10 @@ if page == "Recipe Library":
                 # Fuzzy-match ingredient names against existing DB ingredients
                 with get_session(engine) as ses:
                     existing_names = [i.name for i in list_ingredients(ses)]
-                resolved, pending = resolve_lines(data["lines"], existing_names)
+                    aliases, not_same = load_match_memory(ses)
+                resolved, pending = resolve_lines(
+                    data["lines"], existing_names, aliases=aliases, not_same=not_same
+                )
                 data["lines"] = resolved
                 st.session_state["import_data"] = data
                 st.session_state["import_url_final"] = u.strip()
@@ -236,6 +247,7 @@ if page == "Recipe Library":
             pending = st.session_state.get("import_pending", [])
             if pending:
                 st.markdown("**Review these possible matches:**")
+                st.caption("Your answers are remembered when you save, so you won't be asked about these again. You can change them on the Ingredients page.")
                 user_choices = {}
                 for hit in pending:
                     choice = st.radio(
@@ -270,6 +282,13 @@ if page == "Recipe Library":
                         if clash:
                             st.error(f'A recipe called "{clash.name}" already exists. Change the name above, or edit the existing recipe instead.')
                         else:
+                            # Remember each review answer so it's never asked again
+                            for hit in st.session_state.get("import_pending", []):
+                                choice = st.session_state.get(f"match_{hit['line_idx']}")
+                                if choice == hit["suggested"]:
+                                    remember_same(ses, hit["original"], hit["suggested"])
+                                elif choice == hit["original"]:
+                                    remember_not_same(ses, hit["original"], hit["suggested"])
                             upsert_recipe_with_lines(
                                 ses,
                                 name=save_name,
@@ -631,3 +650,70 @@ elif page == "Ingredients":
                     removed = delete_unused_ingredients(ses)
                 st.success(f"Deleted {removed} unused ingredients.")
                 st.rerun()
+
+    # Saved matching answers: what the importer treats as the same / different
+    st.subheader("Matching memory")
+    st.caption(
+        "How new recipes' ingredient names are matched to yours. These fill in "
+        "by themselves from your answers when importing and from renames/merges "
+        "above; you can also add or remove them here."
+    )
+    with get_session(engine) as ses:
+        aliases = [(a.id, a.alias, a.target) for a in list_aliases(ses)]
+        pairs = [(p.id, p.name_a, p.name_b) for p in list_not_same(ses)]
+    ing_names = sorted((i.name for i in ings), key=str.lower)
+
+    col_same, col_diff = st.columns(2, gap="large")
+    with col_same:
+        st.markdown("**Same as**: recipes that say the left name get your ingredient on the right")
+        if aliases:
+            st.dataframe(
+                pd.DataFrame([{"recipe says": a, "means": t} for _, a, t in aliases]),
+                use_container_width=True, hide_index=True,
+                height=_auto_df_height(len(aliases), max_px=400),
+            )
+            labels = {f"{a} → {t}": i for i, a, t in aliases}
+            drop = st.multiselect("Remove", list(labels), key="alias_remove")
+            if drop and st.button("Remove selected", key="alias_remove_btn"):
+                with get_session(engine) as ses:
+                    forget_aliases(ses, [labels[d] for d in drop])
+                st.rerun()
+        else:
+            st.caption("Nothing saved yet.")
+        with st.form("alias_add", clear_on_submit=True):
+            new_alias = st.text_input("Recipe says", placeholder="scallions")
+            new_target = st.selectbox("Means", ing_names, index=None, placeholder="Choose an ingredient")
+            if st.form_submit_button("Add"):
+                with get_session(engine) as ses:
+                    ok = remember_same(ses, new_alias, new_target or "")
+                if ok:
+                    st.rerun()
+                else:
+                    st.warning("Give a name and pick a different ingredient for it to mean.")
+
+    with col_diff:
+        st.markdown("**Not the same**: never suggested as a match")
+        if pairs:
+            st.dataframe(
+                pd.DataFrame([{"name": a, "is not": b} for _, a, b in pairs]),
+                use_container_width=True, hide_index=True,
+                height=_auto_df_height(len(pairs), max_px=400),
+            )
+            labels = {f"{a} ≠ {b}": i for i, a, b in pairs}
+            drop = st.multiselect("Remove", list(labels), key="notsame_remove")
+            if drop and st.button("Remove selected", key="notsame_remove_btn"):
+                with get_session(engine) as ses:
+                    forget_not_same(ses, [labels[d] for d in drop])
+                st.rerun()
+        else:
+            st.caption("Nothing saved yet.")
+        with st.form("notsame_add", clear_on_submit=True):
+            name_a = st.text_input("Name", placeholder="cayenne pepper")
+            name_b = st.selectbox("Is not", ing_names, index=None, placeholder="Choose an ingredient")
+            if st.form_submit_button("Add"):
+                with get_session(engine) as ses:
+                    ok = remember_not_same(ses, name_a, name_b or "")
+                if ok:
+                    st.rerun()
+                else:
+                    st.warning("Give a name and pick a different ingredient, or that pair is already saved.")
