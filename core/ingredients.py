@@ -2,7 +2,8 @@
 import re
 from typing import Dict, List, Optional, Tuple
 
-from rapidfuzz import fuzz, process
+from rapidfuzz import fuzz
+from rapidfuzz.distance import Indel
 
 # Descriptors that don't identify the ingredient itself
 _STRIP_WORDS = {
@@ -30,22 +31,21 @@ def normalize_name(name: str) -> str:
 
 
 # Words that turn a base ingredient into a different one: "coconut milk" is not
-# "milk", "brown sugar" is not "sugar".
+# "milk", "brown sugar" is not "sugar". Plain describing words ("black pepper"
+# vs "pepper", "yellow onion" vs "onion") aren't here: those get offered as a
+# possible match for the user to confirm.
 _IDENTITY_WORDS = {
     "coconut", "almond", "oat", "soy", "rice", "cashew", "goat", "buttermilk",
     "brown", "powdered", "confectioners", "condensed", "evaporated", "smoked",
     "sweet", "sour", "baking", "cream", "corn", "cornstarch", "self-rising",
     "bread", "cake", "pastry", "wine", "vinegar", "sesame", "olive", "vegetable",
     "canola", "peanut", "chicken", "beef", "pork", "turkey", "fish", "oyster",
-    "rich", "dark", "light", "spiced", "golden", "white", "black", "red", "green",
+    "rich", "spiced", "cayenne", "chili", "chile", "demerara", "turbinado",
+    "muscovado",
 }
 
 # Packaging, not the ingredient: "Earl Grey tea bags" is Earl Grey tea.
 _PACKAGING_WORDS = {"bag", "can", "jar", "bottle", "packet", "package", "box", "tin", "carton"}
-
-# How alike two words must be to count as the same word (typos, plurals):
-# "basking"/"baking" passes, "lime"/"lemon" and "soda"/"powder" don't.
-_WORD_SIMILARITY = 80.0
 
 
 def _singular(word: str) -> str:
@@ -64,34 +64,55 @@ def _word_list(norm_name: str) -> List[str]:
 
 
 def _same_word(a: str, b: str) -> bool:
-    return a == b or fuzz.ratio(a, b) >= _WORD_SIMILARITY
+    """Same word, or a likely typo of it: one letter missing or extra
+    ("basking"/"baking", "tomatos"/"tomatoes") or two letters swapped
+    ("galric"/"garlic"). A different letter in the same place is not a typo
+    here, because it is too often a different word ("butter"/"bitter").
+    """
+    if a == b:
+        return True
+    if min(len(a), len(b)) < 4:
+        return False
+    if Indel.distance(a, b) <= 1:
+        return True
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]]
+    return False
 
 
-def same_ingredient(a: str, b: str) -> bool:
-    """Could two normalized names be the same ingredient?
+def _relation(a: str, b: str) -> Optional[str]:
+    """How two normalized names relate, word by word:
 
-    Word by word, not letter by letter:
-      - every word of the shorter name must appear (allowing typos and
-        plurals) in the longer one, so "baking powder" never matches
-        "baking soda", and "black pepper" never matches "white pepper";
-      - the last word, the kind of thing it is, must agree, so "garlic
-        powder" never matches "garlic";
-      - extra words in the longer name can't be ones that make it a
-        different product ("coconut milk" vs "milk").
+      "same"  — the same words, allowing typos, plurals and word order
+                ("baking sodas" / "baking soda", "dark aged rum" / "aged dark rum");
+      "extra" — one is the other plus describing words ("black pepper" /
+                "pepper"): could be the same, worth asking;
+      None    — different ingredients.
+
+    Different when a word of the shorter name is missing from the longer one
+    ("baking powder" / "baking soda", "black pepper" / "white pepper"), when
+    the last word, the kind of thing it is, differs ("garlic powder" /
+    "garlic"), or when an extra word makes a different product ("coconut
+    milk" / "milk").
     """
     wa, wb = _word_list(a), _word_list(b)
     if not wa or not wb:
-        return False
+        return None
     short, long_ = (wa, wb) if len(wa) <= len(wb) else (wb, wa)
     if not _same_word(short[-1], long_[-1]):
-        return False
+        return None
     unused = list(long_)
     for w in short:
         hit = next((u for u in unused if _same_word(w, u)), None)
         if hit is None:
-            return False
+            return None
         unused.remove(hit)
-    return not any(u in _IDENTITY_WORDS for u in unused)
+    if not unused:
+        return "same"
+    if any(u in _IDENTITY_WORDS for u in unused):
+        return None
+    return "extra"
 
 
 def find_match(
@@ -101,12 +122,14 @@ def find_match(
     medium: float = 72.0,
 ) -> Tuple[Optional[str], float, str]:
     """
-    Compare `name` against `existing_names` using fuzzy token-sort matching
-    on normalized forms.
+    Compare `name` against `existing_names` on normalized forms: a
+    word-by-word check decides whether two names could be the same
+    ingredient, and fuzzy token-sort similarity decides how sure that is.
 
     Returns (best_existing_name, score, confidence) where confidence is one of:
-      "high"   — auto-merge (score >= high)
-      "medium" — ask the user (medium <= score < high)
+      "high"   — auto-merge (score >= high): typos, plurals, word order
+      "medium" — ask the user (medium <= score < high), including a name
+                 plus describing words ("black pepper" for "pepper")
       "none"   — treat as new ingredient
     """
     if not existing_names or not name.strip():
@@ -115,24 +138,35 @@ def find_match(
     norm_input = normalize_name(name)
     norm_map: Dict[str, str] = {normalize_name(e): e for e in existing_names}
 
-    # Best-scoring candidate that could really be the same ingredient: a high
-    # letter score alone isn't enough ("baking powder" vs "baking soda").
-    candidates = process.extract(
-        norm_input, list(norm_map.keys()), scorer=fuzz.token_sort_ratio, limit=None
-    )
-    best = next(
-        ((m, sc) for m, sc, _ in candidates if sc >= medium and same_ingredient(norm_input, m)),
-        None,
-    )
+    # Don't match a name to itself (happens when re-importing a recipe)
+    if any(e.strip().lower() == name.strip().lower() for e in existing_names):
+        return None, 100.0, "none"
+
+    # Letter similarity ranks the candidates, but only names that pass the
+    # word-by-word check count: "baking powder" is never "baking soda".
+    best: Optional[Tuple[float, float, str]] = None
+    for cand_norm in norm_map:
+        rel = _relation(norm_input, cand_norm)
+        if rel is None:
+            continue
+        score = fuzz.token_sort_ratio(norm_input, cand_norm)
+        if rel == "same" and sorted(_word_list(norm_input)) == sorted(_word_list(cand_norm)):
+            # Identical once plurals and packaging are set aside: "onions"
+            score = max(score, high)
+        elif rel == "extra":
+            # "pepper" vs "black pepper": always ask, never merge silently
+            score = min(max(score, medium), high - 0.1)
+        elif score < medium:
+            continue
+        # On a tie, prefer the closer spelling
+        key = (score, fuzz.ratio(norm_input, cand_norm), cand_norm)
+        if best is None or key[:2] > best[:2]:
+            best = key
     if best is None:
         return None, 0.0, "none"
-    matched_norm, score = best
+
+    score, _, matched_norm = best
     matched_original = norm_map[matched_norm]
-
-    # Don't match a name to itself (happens when re-importing a recipe)
-    if matched_original.lower() == name.strip().lower():
-        return None, score, "none"
-
     if score >= high:
         return matched_original, score, "high"
     return matched_original, score, "medium"
