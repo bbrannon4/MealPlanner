@@ -3,10 +3,39 @@ import json
 import re
 from datetime import date
 
+import sys
+
 import pandas as pd
 import streamlit as st
 from sqlalchemy import func
-from sqlmodel import select
+from sqlmodel import SQLModel, select
+from sqlmodel.main import default_registry
+
+
+def _drop_stale_models():
+    """Start the app's own modules afresh after Streamlit reloads changed code.
+
+    On a code change (a git push on Streamlit Cloud) Streamlit re-imports the
+    changed files into the running server. Re-running core/schema.py would
+    declare the models a second time next to the old ones, and SQLAlchemy then
+    fails every query with 'Multiple classes found for path "Recipe"'. So when
+    the models were reloaded, or are already doubled, forget all of core.* and
+    the old model definitions, and import everything again together.
+    """
+    names = [m.class_.__name__ for m in default_registry.mappers]
+    schema_reloaded = bool(names) and "core.schema" not in sys.modules
+    if schema_reloaded or len(names) != len(set(names)):
+        for mod in [m for m in sys.modules if m == "core" or m.startswith("core.")]:
+            del sys.modules[mod]
+        default_registry.dispose()
+        # dispose() leaves empty placeholders in the name lookup ("Recipe" ->
+        # nothing), which then break relationship setup; SQLAlchemy rebuilds
+        # the lookup as the models are declared again.
+        default_registry._class_registry.clear()
+        SQLModel.metadata.clear()
+
+
+_drop_stale_models()
 
 from core.db import init_engine, init_db, get_session
 from core.schema import Recipe, Ingredient, RecipeIngredient, Category
@@ -46,7 +75,16 @@ def _engine():
     return e
 
 
+@st.cache_resource
+def _ensure_tables(_eng, table_names: tuple):
+    """Create any missing tables once per set of models, so a deploy that adds
+    a table creates it without rebooting the app."""
+    init_db(_eng)
+    return table_names
+
+
 engine = _engine()
+_ensure_tables(engine, tuple(sorted(SQLModel.metadata.tables)))
 
 st.set_page_config(page_title=APP_TITLE, layout="wide")
 st.title(APP_TITLE)
